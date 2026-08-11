@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -18,42 +19,150 @@ st.set_page_config(
 
 
 # ============================================================
+# DOSYA YOLU
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+CSV_FILE = BASE_DIR / "books.csv"
+
+
+# ============================================================
 # METİN TEMİZLEME
 # ============================================================
 
+def fix_encoding(text):
+    """
+    CSV'de BiliÅŸsel gibi bozuk Türkçe karakterler
+    varsa mümkün olduğunca düzeltir.
+    """
+
+    if text is None:
+        return ""
+
+    text = str(text)
+
+    mojibake_markers = [
+        "Ã",
+        "Ä",
+        "Å",
+        "Æ",
+        "â",
+        "ð",
+        "�"
+    ]
+
+    if any(marker in text for marker in mojibake_markers):
+
+        try:
+            repaired = text.encode(
+                "latin1"
+            ).decode(
+                "utf-8"
+            )
+
+            return repaired
+
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+
+    return text
+
+
 def normalize_text(text):
+
+    text = fix_encoding(text)
+
     text = str(text).lower().strip()
-    text = re.sub(r"\s+", " ", text)
+
+    text = re.sub(
+        r"\s+",
+        " ",
+        text
+    )
+
     return text
 
 
 def normalize_title(text):
+
     text = normalize_text(text)
 
-    # Baskı/cilt gibi ifadeleri temizle
+    # Baskı / cilt / edition gibi ifadeleri temizle
     text = re.sub(
         r"\b(cilt|volume|vol|edition|ed|baskı)\s*\d*\b",
         "",
         text
     )
 
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(
+        r"\s+",
+        " ",
+        text
+    ).strip()
 
     return text
 
 
 # ============================================================
-# KİTAPLARI YÜKLE
+# CSV OKUMA
 # ============================================================
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_books():
 
-    books = pd.read_csv(
-        "books.csv",
-        dtype=str,
-        engine="python"
-    )
+    if not CSV_FILE.exists():
+
+        st.error(
+            f"❌ books.csv bulunamadı.\n\n"
+            f"Aranan konum:\n{CSV_FILE}"
+        )
+
+        st.stop()
+
+    # Farklı encoding ihtimallerini sırayla dene
+    encodings = [
+        "utf-8-sig",
+        "utf-8",
+        "cp1254",
+        "windows-1254",
+        "latin1"
+    ]
+
+    books = None
+    last_error = None
+
+    for encoding in encodings:
+
+        try:
+
+            books = pd.read_csv(
+                CSV_FILE,
+                dtype=str,
+                encoding=encoding,
+                engine="python",
+                on_bad_lines="skip"
+            )
+
+            if books is not None and len(books) > 0:
+                break
+
+        except Exception as error:
+
+            last_error = error
+            books = None
+
+    if books is None or books.empty:
+
+        st.error(
+            "❌ books.csv okunamadı.\n\n"
+            f"Son hata: {last_error}"
+        )
+
+        st.stop()
+
+    # --------------------------------------------------------
+    # GEREKLİ SÜTUNLAR
+    # --------------------------------------------------------
 
     required_columns = [
         "book_title",
@@ -65,50 +174,73 @@ def load_books():
     for column in required_columns:
 
         if column not in books.columns:
+
             books[column] = ""
 
         books[column] = (
             books[column]
             .fillna("")
             .astype(str)
+            .map(fix_encoding)
             .str.strip()
         )
 
-    books["search_title"] = books["book_title"].apply(
-        normalize_title
+    # --------------------------------------------------------
+    # BOŞ BAŞLIKLARI ÇIKAR
+    # --------------------------------------------------------
+
+    books = books[
+        books["book_title"].str.strip() != ""
+    ].copy()
+
+    # --------------------------------------------------------
+    # ARAMA SÜTUNLARI
+    # --------------------------------------------------------
+
+    books["search_title"] = (
+        books["book_title"]
+        .map(normalize_title)
     )
 
-    books["search_author"] = books["book_author"].apply(
-        normalize_text
+    books["search_author"] = (
+        books["book_author"]
+        .map(normalize_text)
     )
 
-    books["search_category"] = books[
-        "book_category_name"
-    ].apply(
-        normalize_text
+    books["search_category"] = (
+        books["book_category_name"]
+        .map(normalize_text)
     )
+
+    # --------------------------------------------------------
+    # ÖNERİ METNİ
+    # --------------------------------------------------------
 
     books["recommendation_text"] = (
-        books["book_title"] + " "
-        + books["book_title"] + " "
-        + books["book_author"] + " "
-        + books["book_category_name"] + " "
+        books["book_title"]
+        + " "
+        + books["book_title"]
+        + " "
+        + books["book_author"]
+        + " "
+        + books["book_category_name"]
+        + " "
         + books["book_detail"]
     )
 
-    return books
+    return books.reset_index(drop=True)
 
 
 books = load_books()
 
 
 # ============================================================
-# AKADEMİK / TEKNİK / EĞİTİM KELİMELERİ
+# AKADEMİK / TEKNİK KELİMELER
 # ============================================================
 
 BAD_WORDS = [
 
-    # Teknik
+    # İngilizce teknik
     "textbook",
     "manual",
     "handbook",
@@ -123,51 +255,48 @@ BAD_WORDS = [
     "statistics",
     "programming",
     "algorithm",
-    "research",
     "clinical",
     "diagnosis",
     "anatomy",
-    "law",
-    "economics",
     "software",
     "database",
     "network",
     "construction",
     "mechanics",
 
-    # Eğitim / İngilizce öğrenme
-    "level",
-    "ecr",
-    "reader",
-    "readers",
-    "learning",
-    "language learning",
-    "english learning",
+    # Akademik
+    "research",
+    "academic",
+    "theory",
+    "theoretical",
+    "thesis",
+    "analysis",
+    "bibliography",
+    "dictionary",
+    "encyclopedia",
+
+    # İngilizce öğrenme / eğitim
+    "workbook",
+    "activity book",
+    "practice book",
     "teacher",
     "teachers",
     "student",
     "students",
-    "workbook",
-    "activity book",
-    "activities",
-    "practice book",
-    "graded reader",
-    "classic readers",
-    "audio cd",
-    "downloadable",
     "supporting activities",
+    "downloadable",
+    "audio cd",
     "vocabulary",
     "grammar",
+    "language learning",
+    "english learning",
 
     # Türkçe akademik
     "ders kitabı",
-    "dersleri",
-    "uygulamaları",
     "uygulama kitabı",
     "mesleki",
     "klinik",
     "tanı rehberi",
-    "rehber",
     "teknik",
     "teknikleri",
     "mühendislik",
@@ -185,16 +314,11 @@ BAD_WORDS = [
     "anatomi",
 
     # Referans
-    "dictionary",
-    "encyclopedia",
-    "bibliography",
     "sözlük",
     "ansiklopedi",
     "kaynakça",
 
     # Teori
-    "theory",
-    "theoretical",
     "teori",
     "teorik",
     "kuram",
@@ -219,7 +343,6 @@ BAD_WORDS = [
 
 ADAPTATION_WORDS = [
 
-    "level",
     "ecr",
     "reader",
     "readers",
@@ -231,18 +354,79 @@ ADAPTATION_WORDS = [
     "unabridged",
     "graded",
     "classic reader",
+    "classic readers",
+    "level",
+    "levels",
     "learning",
-    "english",
-    "language",
+    "language learning",
+    "english learning",
     "teacher",
+    "teachers",
     "student",
+    "students",
     "workbook",
+    "activity book",
     "activities",
-    "practice",
+    "practice book",
     "audio cd",
     "downloadable",
     "supporting activities"
 ]
+
+
+# ============================================================
+# EDEBİYAT İNCELEMESİ / BİYOGRAFİ
+# ============================================================
+
+LITERARY_BAD_WORDS = [
+
+    "biyografi",
+    "biyografik",
+    "biography",
+    "memoir",
+    "inceleme",
+    "eleştiri",
+    "elestiri",
+    "criticism",
+    "literary criticism",
+    "teori",
+    "teorik",
+    "theory",
+    "academic",
+    "akademik",
+    "rehber",
+    "guide",
+    "ders kitabı",
+    "textbook",
+    "araştırma",
+    "research",
+    "tez",
+    "thesis",
+    "sözlük",
+    "dictionary",
+    "ansiklopedi",
+    "encyclopedia",
+    "analiz",
+    "analysis"
+]
+
+
+# ============================================================
+# KELİME SAYMA
+# ============================================================
+
+def count_words(text, words):
+
+    text = normalize_text(text)
+
+    count = 0
+
+    for word in words:
+
+        if word in text:
+            count += 1
+
+    return count
 
 
 # ============================================================
@@ -257,14 +441,40 @@ def academic_score(row):
         + normalize_text(row["book_detail"])
     )
 
-    score = 0
+    return count_words(
+        text,
+        BAD_WORDS
+    )
 
-    for word in BAD_WORDS:
 
-        if word in text:
-            score += 1
+# ============================================================
+# UYARLAMA PUANI
+# ============================================================
 
-    return score
+def adaptation_score(row):
+
+    title = normalize_text(
+        row["book_title"]
+    )
+
+    detail = normalize_text(
+        row["book_detail"]
+    )
+
+    title_score = count_words(
+        title,
+        ADAPTATION_WORDS
+    )
+
+    detail_score = count_words(
+        detail,
+        ADAPTATION_WORDS
+    )
+
+    return (
+        title_score * 3
+        + detail_score
+    )
 
 
 # ============================================================
@@ -273,16 +483,31 @@ def academic_score(row):
 
 def is_quality_book(row):
 
-    title = str(row["book_title"]).strip()
-    author = str(row["book_author"]).strip()
-    detail = str(row["book_detail"]).strip()
+    title = str(
+        row["book_title"]
+    ).strip()
 
+    author = str(
+        row["book_author"]
+    ).strip()
+
+    detail = str(
+        row["book_detail"]
+    ).strip()
+
+    normalized_title = normalize_title(
+        title
+    )
+
+    # Başlık yoksa
     if len(title) < 2:
         return False
 
-    if len(normalize_title(title)) < 2:
+    # Çok kısa başlık
+    if len(normalized_title) < 2:
         return False
 
+    # En az 3 harf
     letter_count = sum(
         char.isalpha()
         for char in title
@@ -291,14 +516,57 @@ def is_quality_book(row):
     if letter_count < 3:
         return False
 
+    # Aşırı uzun başlıklar genellikle ürün açıklaması
     if len(title) > 180:
         return False
 
-    if len(detail) < 20 and len(author) < 2:
+    # Hiç açıklaması / yazarı olmayan kayıtlar
+    if (
+        len(detail) < 20
+        and len(author) < 2
+    ):
         return False
 
-    # Çok fazla akademik işaret varsa çıkar
+    # Çok fazla akademik işaret
     if academic_score(row) >= 2:
+        return False
+
+    # --------------------------------------------------------
+    # ECR / READER / LEVEL GİBİ KİTAPLARI ÇIKAR
+    # --------------------------------------------------------
+
+    adaptation = adaptation_score(row)
+
+    title_normalized = normalize_text(
+        title
+    )
+
+    # Başlıkta doğrudan eğitim / uyarlama varsa kesin çıkar
+    strong_adaptation_words = [
+        "ecr",
+        "reader",
+        "readers",
+        "level",
+        "retold",
+        "adapted",
+        "adaptation",
+        "simplified",
+        "abridged",
+        "graded reader",
+        "classic reader",
+        "workbook",
+        "activity book",
+        "practice book",
+        "english learning"
+    ]
+
+    for word in strong_adaptation_words:
+
+        if word in title_normalized:
+            return False
+
+    # Açıklamada çok fazla eğitim işareti varsa çıkar
+    if adaptation >= 4:
         return False
 
     return True
@@ -310,14 +578,19 @@ def is_quality_book(row):
 
 def remove_duplicates(df):
 
+    if df.empty:
+        return df
+
     df = df.copy()
 
-    df["dedupe_title"] = df["book_title"].apply(
-        normalize_title
+    df["dedupe_title"] = (
+        df["book_title"]
+        .map(normalize_title)
     )
 
-    df["dedupe_author"] = df["book_author"].apply(
-        normalize_text
+    df["dedupe_author"] = (
+        df["book_author"]
+        .map(normalize_text)
     )
 
     df["dedupe_key"] = (
@@ -361,10 +634,13 @@ def remove_duplicates(df):
 # ARAYÜZ
 # ============================================================
 
-st.title("📚 Akıllı Kitap Önerici")
+st.title(
+    "📚 Akıllı Kitap Önerici"
+)
 
 st.write(
-    "Okuduğun kitabı yaz, sana gerçekten benzer kitapları bulalım."
+    "Okuduğun kitabı yaz, sana gerçekten "
+    "benzer kitapları bulalım."
 )
 
 book_name = st.text_input(
@@ -390,8 +666,9 @@ if st.button(
 
         st.stop()
 
-    search = normalize_text(book_name)
-
+    search = normalize_title(
+        book_name
+    )
 
     # ========================================================
     # KİTABI BUL
@@ -415,37 +692,42 @@ if st.button(
 
         partial_matches = exact_matches
 
-
     if partial_matches.empty:
 
         st.error(
-            f"❌ '{book_name}' veri setinde bulunamadı."
+            f"❌ '{book_name}' "
+            "veri setinde bulunamadı."
         )
 
         st.stop()
 
-
-    # Açıklaması daha dolu olan kaydı seç
+    # Açıklaması en dolu kaydı seç
     partial_matches["detail_length"] = (
         partial_matches["book_detail"]
+        .fillna("")
         .str.len()
     )
 
-    partial_matches = partial_matches.sort_values(
-        "detail_length",
-        ascending=False
+    partial_matches = (
+        partial_matches
+        .sort_values(
+            "detail_length",
+            ascending=False
+        )
     )
 
-    selected_index = partial_matches.index[0]
+    selected_index = (
+        partial_matches.index[0]
+    )
 
-    selected_book = books.loc[selected_index]
-
+    selected_book = books.loc[
+        selected_index
+    ]
 
     st.success(
         f"📖 Seçilen kitap: "
         f"{selected_book['book_title']}"
     )
-
 
     selected_title = normalize_title(
         selected_book["book_title"]
@@ -466,20 +748,16 @@ if st.button(
 
     candidates = books.copy()
 
-
-    # Seçilen kitap
+    # Seçilen kitabı çıkar
     candidates = candidates[
         candidates.index != selected_index
     ]
 
-
-    # Aynı başlıklı kitaplar
+    # Aynı başlığı çıkar
     candidates = candidates[
-        candidates["book_title"].apply(
-            normalize_title
-        ) != selected_title
+        candidates["search_title"]
+        != selected_title
     ]
-
 
     # Kalitesiz kitapları çıkar
     candidates = candidates[
@@ -489,15 +767,14 @@ if st.button(
         )
     ].copy()
 
-
-    # Aynı kitapların farklı baskılarını çıkar
+    # Aynı kitapların farklı kayıtlarını tekilleştir
     candidates = remove_duplicates(
         candidates
     )
 
 
     # ========================================================
-    # AYNI KATEGORİYİ ÖNCELİKLENDİR
+    # AYNI KATEGORİ
     # ========================================================
 
     if selected_category:
@@ -512,9 +789,28 @@ if st.button(
         same_category = pd.DataFrame()
 
 
+    # Aynı kategoride yeterince kitap varsa
+    # sadece o kategori üzerinden öner
     if len(same_category) >= 20:
 
         candidates = same_category
+
+    elif len(same_category) >= 5:
+
+        # Önce aynı kategori
+        # sonra diğer kategoriler
+        other_candidates = candidates[
+            candidates["search_category"]
+            != selected_category
+        ].copy()
+
+        candidates = pd.concat(
+            [
+                same_category,
+                other_candidates
+            ],
+            ignore_index=True
+        )
 
 
     if len(candidates) < 5:
@@ -528,7 +824,7 @@ if st.button(
 
 
     # ========================================================
-    # TF-IDF
+    # TF-IDF METİNLERİ
     # ========================================================
 
     selected_text = (
@@ -543,12 +839,17 @@ if st.button(
         + selected_book["book_detail"]
     )
 
-    texts = [
-        selected_text
-    ] + candidates[
-        "recommendation_text"
-    ].tolist()
+    texts = (
+        [selected_text]
+        + candidates[
+            "recommendation_text"
+        ].tolist()
+    )
 
+
+    # ========================================================
+    # TF-IDF
+    # ========================================================
 
     vectorizer = TfidfVectorizer(
         max_features=40000,
@@ -557,17 +858,19 @@ if st.button(
         sublinear_tf=True
     )
 
-
     matrix = vectorizer.fit_transform(
         texts
     )
 
 
+    # ========================================================
+    # BENZERLİK
+    # ========================================================
+
     similarity = cosine_similarity(
         matrix[0:1],
         matrix[1:]
     )[0]
-
 
     candidates = candidates.copy()
 
@@ -632,37 +935,18 @@ if st.button(
     # UYARLAMA / EĞİTİM CEZASI
     # ========================================================
 
-    def adaptation_penalty(row):
-
-        text = (
-            normalize_text(row["book_title"])
-            + " "
-            + normalize_text(row["book_detail"])
-        )
-
-        penalty = 0
-
-        for word in ADAPTATION_WORDS:
-
-            if word in text:
-                penalty += 1
-
-        return penalty
-
-
     candidates["adaptation_penalty"] = (
         candidates.apply(
-            adaptation_penalty,
+            adaptation_score,
             axis=1
         )
     )
 
-
-    # Eğitim / sadeleştirilmiş / seviyeli
-    # kitapları çok ciddi şekilde aşağı çek
+    # Eğitim / ECR / Reader vb.
+    # sonuçları çok ciddi aşağı çek
     candidates["score"] -= (
         candidates["adaptation_penalty"]
-        * 0.20
+        * 0.25
     )
 
 
@@ -670,76 +954,41 @@ if st.button(
     # EDEBİYAT İNCELEMESİ / BİYOGRAFİ CEZASI
     # ========================================================
 
-    literary_bad_words = [
-
-        "biyografi",
-        "biyografik",
-        "biography",
-        "memoir",
-        "inceleme",
-        "eleştiri",
-        "elestiri",
-        "criticism",
-        "literary criticism",
-        "teori",
-        "teorik",
-        "theory",
-        "akademik",
-        "academic",
-        "rehber",
-        "guide",
-        "ders kitabı",
-        "textbook",
-        "araştırma",
-        "research",
-        "tez",
-        "thesis",
-        "sözlük",
-        "dictionary",
-        "ansiklopedi",
-        "encyclopedia",
-        "analiz",
-        "analysis"
-    ]
-
-
-    def literary_penalty(row):
-
-        text = (
-            normalize_text(row["book_title"])
-            + " "
-            + normalize_text(row["book_detail"])
-        )
-
-        penalty = 0
-
-        for word in literary_bad_words:
-
-            if word in text:
-                penalty += 1
-
-        return penalty
-
-
-    candidates["literary_penalty"] = (
-        candidates.apply(
-            literary_penalty,
-            axis=1
-        )
-    )
-
-
     if "literature" in selected_category:
+
+        def literary_penalty(row):
+
+            text = (
+                normalize_text(
+                    row["book_title"]
+                )
+                + " "
+                + normalize_text(
+                    row["book_detail"]
+                )
+            )
+
+            return count_words(
+                text,
+                LITERARY_BAD_WORDS
+            )
+
+        candidates["literary_penalty"] = (
+            candidates.apply(
+                literary_penalty,
+                axis=1
+            )
+        )
 
         candidates["score"] -= (
             candidates["literary_penalty"]
-            * 0.10
+            * 0.15
         )
 
 
     # ========================================================
-    # SEÇİLEN KİTABIN ADI BAŞKA KİTABIN
-    # AÇIKLAMASINDA GEÇİYORSA CEZA
+    # SEÇİLEN KİTABIN BAŞLIĞI
+    # AÇIKLAMADA GEÇİYORSA CEZA
     # ========================================================
 
     title_words = [
@@ -748,13 +997,16 @@ if st.button(
         if len(word) >= 4
     ]
 
-
     def title_mention_penalty(row):
 
         text = (
-            normalize_text(row["book_title"])
+            normalize_text(
+                row["book_title"]
+            )
             + " "
-            + normalize_text(row["book_detail"])
+            + normalize_text(
+                row["book_detail"]
+            )
         )
 
         count = 0
@@ -766,7 +1018,6 @@ if st.button(
 
         return count
 
-
     candidates["title_mention"] = (
         candidates.apply(
             title_mention_penalty,
@@ -774,11 +1025,7 @@ if st.button(
         )
     )
 
-
-    candidates.loc[
-        candidates["search_title"] != selected_title,
-        "score"
-    ] -= (
+    candidates["score"] -= (
         candidates["title_mention"]
         * 0.12
     )
@@ -794,13 +1041,16 @@ if st.button(
         if len(word) > 3
     ]
 
-
     def author_in_text(row):
 
         text = (
-            normalize_text(row["book_title"])
+            normalize_text(
+                row["book_title"]
+            )
             + " "
-            + normalize_text(row["book_detail"])
+            + normalize_text(
+                row["book_detail"]
+            )
         )
 
         matches = 0
@@ -812,14 +1062,12 @@ if st.button(
 
         return matches
 
-
     candidates["author_mentions"] = (
         candidates.apply(
             author_in_text,
             axis=1
         )
     )
-
 
     candidates.loc[
         candidates["search_author"]
@@ -840,7 +1088,7 @@ if st.button(
     ].copy()
 
 
-    if len(candidates) == 0:
+    if candidates.empty:
 
         st.warning(
             "Bu kitap için yeterince benzer "
@@ -878,13 +1126,12 @@ if st.button(
 
     shown = 0
 
-
     for _, book in recommendations.iterrows():
 
         st.markdown(
-            f"### 📖 {book['book_title']}"
+            f"### 📖 "
+            f"{book['book_title']}"
         )
-
 
         if book["book_author"].strip():
 
@@ -893,18 +1140,20 @@ if st.button(
                 f"{book['book_author']}"
             )
 
-
-        if book["book_category_name"].strip():
+        if book[
+            "book_category_name"
+        ].strip():
 
             st.write(
                 f"**Kategori:** "
                 f"{book['book_category_name']}"
             )
 
-
         if book["book_detail"].strip():
 
-            detail = book["book_detail"]
+            detail = book[
+                "book_detail"
+            ]
 
             if len(detail) > 300:
 
@@ -915,12 +1164,10 @@ if st.button(
 
             st.write(detail)
 
-
         st.divider()
-
 
         shown += 1
 
-
         if shown >= 5:
             break
+
